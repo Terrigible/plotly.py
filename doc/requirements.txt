@@ -4,6 +4,7 @@ cufflinks==0.17.3
 dash-bio
 dask==2023.3.2
 datashader==0.15.0
+fastsimdjson
 geodatasets==2026.1.0
 geopandas==1.1.2
 geoparse<=2.0.3
@@ -19,7 +20,6 @@ nbconvert==7.17.2
 networkx==2.8.0
 notebook
 numpy==1.24.4
-orjson
 pandas==2.0.3
 pathlib
 patsy==0.5.6

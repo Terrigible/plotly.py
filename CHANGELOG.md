@@ -4,6 +4,9 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+### Changed
+- Replace the optional `orjson` JSON engine with [`fastsimdjson`](https://pypi.org/project/fastsimdjson/). When `fastsimdjson` is installed, the `"auto"` engine uses it for `to_json`, `from_json` and related functions. Its output is the same as the `orjson` engine's, except for a few numpy and pandas values, which are now written as the `"json"` engine writes them: `datetime64` values keep their full precision and unit, masked array entries become `null`, 0-d arrays become scalars, and nullable integer Series stay integers. `engine="orjson"` still works as a deprecated alias for `engine="fastsimdjson"` and emits a `DeprecationWarning`.
+
 
 ## [7.2.0] - 2026-11-24
 
