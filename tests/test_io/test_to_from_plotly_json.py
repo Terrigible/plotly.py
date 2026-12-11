@@ -8,11 +8,12 @@ import json
 import datetime
 import re
 import sys
+import uuid
 import warnings
 from pytz import timezone
 from _plotly_utils.optional_imports import get_module
 
-orjson = get_module("orjson")
+fastsimdjson = get_module("fastsimdjson")
 
 eastern = timezone("US/Eastern")
 
@@ -67,8 +68,8 @@ def check_roundtrip(value, engine, pretty):
 
 
 # Fixtures
-if orjson is not None:
-    engines = ["json", "orjson", "auto"]
+if fastsimdjson is not None:
+    engines = ["json", "fastsimdjson", "auto"]
 else:
     engines = ["json", "auto"]
 
@@ -209,9 +210,9 @@ def test_datetime_arrays(datetime_array, engine, pretty):
 
     array_str = to_json_test(dt_values)
     expected = build_test_dict_string(array_str)
-    if orjson:
-        # orjson always serializes datetime64 to ns, but json will return either
-        # full seconds or microseconds, if the rest is zeros.
+    if fastsimdjson:
+        # datetime64 values may be written with or without trailing zeros in
+        # their fractional seconds, depending on the unit and the engine.
         # we don't care about any trailing zeros
         trailing_zeros = re.compile(r'[.]?0+"')
         result = trailing_zeros.sub('"', result)
@@ -266,3 +267,50 @@ def test_sanitize_json(engine):
 def test_na_values(engine, na_value):
     result = pio.to_json_plotly(na_value, engine=engine)
     assert result == "null"
+
+
+@pytest.mark.skipif(fastsimdjson is None, reason="requires fastsimdjson")
+def test_fastsimdjson_uuid_and_date_keys():
+    u = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    value = {
+        "a": u,
+        "b": {datetime.date(2020, 1, 2): 1, datetime.datetime(2020, 1, 2, 3): 2},
+        "c": [{u: datetime.time(4, 5)}],
+    }
+    result = pio.to_json_plotly(value, engine="fastsimdjson")
+    assert result == (
+        '{"a":"12345678-1234-5678-1234-567812345678",'
+        '"b":{"2020-01-02":1,"2020-01-02T03:00:00":2},'
+        '"c":[{"12345678-1234-5678-1234-567812345678":"04:05:00"}]}'
+    )
+
+
+@pytest.mark.skipif(fastsimdjson is None, reason="requires fastsimdjson")
+def test_fastsimdjson_unserializable_raises_type_error():
+    class Unknown:
+        pass
+
+    with pytest.raises(TypeError, match="Unknown"):
+        pio.to_json_plotly({"a": Unknown()}, engine="fastsimdjson")
+
+
+@pytest.mark.skipif(fastsimdjson is None, reason="requires fastsimdjson")
+def test_orjson_engine_is_deprecated_alias():
+    value = {"a": [1, 2]}
+    with pytest.warns(DeprecationWarning, match="fastsimdjson") as record:
+        result = pio.to_json_plotly(value, engine="orjson")
+    assert result == pio.to_json_plotly(value, engine="fastsimdjson")
+    assert record[0].filename == __file__
+
+    with pytest.warns(DeprecationWarning, match="fastsimdjson") as record:
+        assert pio.from_json_plotly(result, engine="orjson") == value
+    assert record[0].filename == __file__
+
+    original = pio.config.default_engine
+    try:
+        with pytest.warns(DeprecationWarning, match="fastsimdjson") as record:
+            pio.config.default_engine = "orjson"
+        assert record[0].filename == __file__
+        assert pio.config.default_engine == "fastsimdjson"
+    finally:
+        pio.config.default_engine = original

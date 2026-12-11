@@ -1,6 +1,9 @@
 import json
 import decimal
 import datetime
+import os
+import sys
+import uuid
 import warnings
 from pathlib import Path
 
@@ -9,8 +12,42 @@ from _plotly_utils.optional_imports import get_module
 from _plotly_utils.basevalidators import ImageUriValidator
 
 
+# Deprecated engine names, mapped to the engine that replaced them
+_deprecated_engines = {"orjson": "fastsimdjson"}
+
+
+_PLOTLY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _caller_stacklevel():
+    """
+    Return the warnings.warn stacklevel of the first caller of our caller
+    that lives outside the plotly package, so that a warning points at user code
+    """
+    stacklevel = 2
+    frame = sys._getframe(2)
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(
+        _PLOTLY_DIR + os.sep
+    ):
+        frame = frame.f_back
+        stacklevel += 1
+    return stacklevel
+
+
+def _warn_deprecated_engine(engine):
+    warnings.warn(
+        'The "{old}" JSON engine has been replaced by "{new}"; '
+        'use engine="{new}" instead.'.format(
+            old=engine, new=_deprecated_engines[engine]
+        ),
+        DeprecationWarning,
+        stacklevel=_caller_stacklevel(),
+    )
+    return _deprecated_engines[engine]
+
+
 class JsonConfig(object):
-    _valid_engines = ("json", "orjson", "auto")
+    _valid_engines = ("json", "fastsimdjson", "auto")
 
     def __init__(self):
         self._default_engine = "auto"
@@ -21,6 +58,9 @@ class JsonConfig(object):
 
     @default_engine.setter
     def default_engine(self, val):
+        if val in _deprecated_engines:
+            val = _warn_deprecated_engine(val)
+
         if val not in JsonConfig._valid_engines:
             raise ValueError(
                 "Supported JSON engines include {valid}\n    Received {val}".format(
@@ -28,16 +68,18 @@ class JsonConfig(object):
                 )
             )
 
-        if val == "orjson":
-            self.validate_orjson()
+        if val == "fastsimdjson":
+            self.validate_fastsimdjson()
 
         self._default_engine = val
 
     @classmethod
-    def validate_orjson(cls):
-        orjson = get_module("orjson")
-        if orjson is None:
-            raise ValueError("The orjson engine requires the orjson package")
+    def validate_fastsimdjson(cls):
+        fastsimdjson = get_module("fastsimdjson")
+        if fastsimdjson is None:
+            raise ValueError(
+                "The fastsimdjson engine requires the fastsimdjson package"
+            )
 
 
 config = JsonConfig()
@@ -60,7 +102,7 @@ _swap_json = (
     (">", "\\u003e"),
     ("/", "\\u002f"),
 )
-_swap_orjson = _swap_json + (
+_swap_fastsimdjson = _swap_json + (
     ("\u2028", "\\u2028"),
     ("\u2029", "\\u2029"),
 )
@@ -72,6 +114,74 @@ def _safe(json_str, _swap):
         if unsafe_char in out:
             out = out.replace(unsafe_char, safe_char)
     return out
+
+
+def _resolve_engine(engine, fastsimdjson):
+    """Resolve an engine argument to either "json" or "fastsimdjson" """
+    if engine is None:
+        engine = config.default_engine
+
+    if engine in _deprecated_engines:
+        engine = _warn_deprecated_engine(engine)
+
+    if engine == "auto":
+        engine = "fastsimdjson" if fastsimdjson is not None else "json"
+    elif engine not in ["fastsimdjson", "json"]:
+        raise ValueError("Invalid json engine: %s" % engine)
+
+    return engine
+
+
+def _fastsimdjson_default(modules):
+    """
+    Build a `default` hook for fastsimdjson.dumpb that converts the objects
+    it does not serialize natively (numpy arrays and scalars, pandas objects,
+    datetimes, PIL images, nested plotly objects, ...)
+    """
+
+    def default(obj):
+        # fastsimdjson serializes subclasses of int and str, but not of float
+        # (e.g. numpy.float64)
+        if isinstance(obj, float):
+            return float(obj)
+
+        if isinstance(obj, uuid.UUID):
+            return str(obj)
+
+        cleaned = clean_to_json_compatible(
+            obj,
+            numpy_allowed=False,
+            datetime_allowed=False,
+            modules=modules,
+        )
+        if cleaned is obj or type(cleaned) is type(obj):
+            raise TypeError(
+                "Object of type %s is not JSON serializable" % type(obj).__name__
+            )
+        return cleaned
+
+    return default
+
+
+def _stringify_keys(obj):
+    """
+    Convert the dict keys that fastsimdjson rejects even with OPT_NON_STR_KEYS
+    (dates, times, datetimes and UUIDs) to strings, recursively
+    """
+    if isinstance(obj, dict):
+        return {
+            (
+                k.isoformat()
+                if isinstance(k, (datetime.date, datetime.time))
+                else str(k)
+                if isinstance(k, uuid.UUID)
+                else k
+            ): _stringify_keys(v)
+            for k, v in obj.items()
+        }
+    elif isinstance(obj, (list, tuple)):
+        return [_stringify_keys(v) for v in obj]
+    return obj
 
 
 def to_json_plotly(plotly_object, pretty=False, engine=None):
@@ -90,8 +200,9 @@ def to_json_plotly(plotly_object, pretty=False, engine=None):
     engine: str (default None)
         The JSON encoding engine to use. One of:
           - "json" for an engine based on the built-in Python json module
-          - "orjson" for a faster engine that requires the orjson package
-          - "auto" for the "orjson" engine if available, otherwise "json"
+          - "fastsimdjson" for a faster engine that requires the
+            fastsimdjson package
+          - "auto" for the "fastsimdjson" engine if available, otherwise "json"
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
 
@@ -104,19 +215,10 @@ def to_json_plotly(plotly_object, pretty=False, engine=None):
     --------
     to_json : Convert a plotly Figure to JSON with validation
     """
-    orjson = get_module("orjson", should_load=True)
+    fastsimdjson = get_module("fastsimdjson", should_load=True)
 
     # Determine json engine
-    if engine is None:
-        engine = config.default_engine
-
-    if engine == "auto":
-        if orjson is not None:
-            engine = "orjson"
-        else:
-            engine = "json"
-    elif engine not in ["orjson", "json"]:
-        raise ValueError("Invalid json engine: %s" % engine)
+    engine = _resolve_engine(engine, fastsimdjson)
 
     modules = {
         "sage_all": get_module("sage.all", should_load=False),
@@ -140,12 +242,12 @@ def to_json_plotly(plotly_object, pretty=False, engine=None):
         return _safe(
             json.dumps(plotly_object, cls=PlotlyJSONEncoder, **opts), _swap_json
         )
-    elif engine == "orjson":
-        JsonConfig.validate_orjson()
-        opts = orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
+    elif engine == "fastsimdjson":
+        JsonConfig.validate_fastsimdjson()
+        opts = fastsimdjson.OPT_NON_STR_KEYS
 
         if pretty:
-            opts |= orjson.OPT_INDENT_2
+            opts |= fastsimdjson.OPT_INDENT_2
 
         # Plotly
         try:
@@ -153,21 +255,16 @@ def to_json_plotly(plotly_object, pretty=False, engine=None):
         except AttributeError:
             pass
 
-        # Try without cleaning
+        # Objects that fastsimdjson cannot serialize natively (numpy, pandas,
+        # datetimes, ...) are converted on demand by the default hook
+        default = _fastsimdjson_default(modules)
         try:
-            return _safe(
-                orjson.dumps(plotly_object, option=opts).decode("utf8"), _swap_orjson
-            )
+            encoded = fastsimdjson.dumpb(plotly_object, default=default, option=opts)
         except TypeError:
-            pass
-
-        cleaned = clean_to_json_compatible(
-            plotly_object,
-            numpy_allowed=True,
-            datetime_allowed=True,
-            modules=modules,
-        )
-        return _safe(orjson.dumps(cleaned, option=opts).decode("utf8"), _swap_orjson)
+            encoded = fastsimdjson.dumpb(
+                _stringify_keys(plotly_object), default=default, option=opts
+            )
+        return _safe(encoded.decode("utf8"), _swap_fastsimdjson)
 
 
 def to_json(fig, validate=True, pretty=False, remove_uids=True, engine=None):
@@ -193,8 +290,9 @@ def to_json(fig, validate=True, pretty=False, remove_uids=True, engine=None):
     engine: str (default None)
         The JSON encoding engine to use. One of:
           - "json" for an engine based on the built-in Python json module
-          - "orjson" for a faster engine that requires the orjson package
-          - "auto" for the "orjson" engine if available, otherwise "json"
+          - "fastsimdjson" for a faster engine that requires the
+            fastsimdjson package
+          - "auto" for the "fastsimdjson" engine if available, otherwise "json"
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
 
@@ -246,8 +344,9 @@ def write_json(fig, file, validate=True, pretty=False, remove_uids=True, engine=
     engine: str (default None)
         The JSON encoding engine to use. One of:
           - "json" for an engine based on the built-in Python json module
-          - "orjson" for a faster engine that requires the orjson package
-          - "auto" for the "orjson" engine if available, otherwise "json"
+          - "fastsimdjson" for a faster engine that requires the
+            fastsimdjson package
+          - "auto" for the "fastsimdjson" engine if available, otherwise "json"
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
     Returns
@@ -308,9 +407,10 @@ def from_json_plotly(value, engine=None):
     engine: str (default None)
         The JSON decoding engine to use. One of:
           - if "json", parse JSON using built in json module
-          - if "orjson", parse using the faster orjson module, requires the orjson
-            package
-          - if "auto" use orjson module if available, otherwise use the json module
+          - if "fastsimdjson", parse using the faster fastsimdjson module,
+            requires the fastsimdjson package
+          - if "auto" use fastsimdjson module if available, otherwise use the
+            json module
 
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
@@ -323,7 +423,7 @@ def from_json_plotly(value, engine=None):
     --------
     from_json_plotly : Parse JSON with plotly conventions into a dict
     """
-    orjson = get_module("orjson", should_load=True)
+    fastsimdjson = get_module("fastsimdjson", should_load=True)
 
     # Validate value
     # --------------
@@ -335,21 +435,12 @@ from_json_plotly requires a string or bytes argument but received value of type 
         )
 
     # Determine json engine
-    if engine is None:
-        engine = config.default_engine
+    engine = _resolve_engine(engine, fastsimdjson)
 
-    if engine == "auto":
-        if orjson is not None:
-            engine = "orjson"
-        else:
-            engine = "json"
-    elif engine not in ["orjson", "json"]:
-        raise ValueError("Invalid json engine: %s" % engine)
-
-    if engine == "orjson":
-        JsonConfig.validate_orjson()
-        # orjson handles bytes input natively
-        value_dict = orjson.loads(value)
+    if engine == "fastsimdjson":
+        JsonConfig.validate_fastsimdjson()
+        # fastsimdjson handles bytes input natively
+        value_dict = fastsimdjson.loads(value)
     else:
         # decode bytes to str for built-in json module
         if isinstance(value, bytes):
@@ -379,9 +470,10 @@ def from_json(value, output_type="Figure", skip_invalid=False, engine=None):
     engine: str (default None)
         The JSON decoding engine to use. One of:
           - if "json", parse JSON using built in json module
-          - if "orjson", parse using the faster orjson module, requires the orjson
-            package
-          - if "auto" use orjson module if available, otherwise use the json module
+          - if "fastsimdjson", parse using the faster fastsimdjson module,
+            requires the fastsimdjson package
+          - if "auto" use fastsimdjson module if available, otherwise use the
+            json module
 
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
@@ -435,9 +527,10 @@ def read_json(file, output_type="Figure", skip_invalid=False, engine=None):
     engine: str (default None)
         The JSON decoding engine to use. One of:
           - if "json", parse JSON using built in json module
-          - if "orjson", parse using the faster orjson module, requires the orjson
-            package
-          - if "auto" use orjson module if available, otherwise use the json module
+          - if "fastsimdjson", parse using the faster fastsimdjson module,
+            requires the fastsimdjson package
+          - if "auto" use fastsimdjson module if available, otherwise use the
+            json module
 
         If not specified, the default engine is set to the current value of
         plotly.io.json.config.default_engine.
